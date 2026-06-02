@@ -10,9 +10,9 @@ import type {
 
 declare const PluginAPI: {
   registerIssueProvider(definition: IssueProviderPluginDefinition): void;
-  startOAuthFlow(config: OAuthFlowConfig): Promise<OAuthTokenResult>;
-  getOAuthToken(): Promise<string | null>;
-  clearOAuthToken(): Promise<void>;
+  startOAuthFlow(config: OAuthFlowConfig, key?: string): Promise<OAuthTokenResult>;
+  getOAuthToken(key?: string): Promise<string | null>;
+  clearOAuthToken(key?: string): Promise<void>;
 };
 
 const GOOGLE_CALENDAR_API = 'https://www.googleapis.com/calendar/v3';
@@ -48,6 +48,7 @@ interface GoogleCalendarConfig {
   showDeclinedEvents?: boolean;
   isAutoTimeBlock?: boolean;
   timeBlockCalendarId?: string;
+  oauthTokenKey?: string;
   // Legacy field — migrated at runtime
   calendarId?: string;
 }
@@ -331,7 +332,7 @@ PluginAPI.registerIssueProvider({
     {
       key: 'oauth',
       type: 'oauthButton' as const,
-      label: 'Connect Google Account',
+      label: 'Connect or switch this Google account',
       oauthConfig: {
         authUrl: GOOGLE_AUTH_URL,
         tokenUrl: GOOGLE_TOKEN_URL,
@@ -349,7 +350,8 @@ PluginAPI.registerIssueProvider({
       key: 'readCalendarIds',
       type: 'multiSelect' as const,
       label: 'Calendars to display',
-      description: 'Select which calendars to show in planner and schedule views.',
+      description:
+        'Select calendars from this connected Google account to show in planner and schedule views.',
       required: true,
       options: [{ label: 'Primary', value: 'primary' }],
       loadOptions: loadAllCalendars,
@@ -358,7 +360,8 @@ PluginAPI.registerIssueProvider({
       key: 'writeCalendarId',
       type: 'select' as const,
       label: 'Default calendar for new events',
-      description: 'Used when creating or rescheduling events directly from the planner.',
+      description:
+        'Used when creating or rescheduling events. Add another Google Calendar provider to connect a different Google account.',
       required: true,
       options: [{ label: 'Primary', value: 'primary' }],
       loadOptions: loadWritableCalendars,
@@ -396,8 +399,9 @@ PluginAPI.registerIssueProvider({
     },
   ],
 
-  async getHeaders(_config: Record<string, unknown>): Promise<Record<string, string>> {
-    const token = await PluginAPI.getOAuthToken();
+  async getHeaders(config: Record<string, unknown>): Promise<Record<string, string>> {
+    const cfg = migrateConfig(config);
+    const token = await PluginAPI.getOAuthToken(cfg.oauthTokenKey);
     if (!token) {
       throw new Error('Not authenticated. Please connect your Google account first.');
     }

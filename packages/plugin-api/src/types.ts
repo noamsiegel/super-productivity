@@ -669,11 +669,11 @@ export interface PluginAPI {
   getCurrentLanguage(): string;
 
   // oauth
-  startOAuthFlow(config: OAuthFlowConfig): Promise<OAuthTokenResult>;
+  startOAuthFlow(config: OAuthFlowConfig, key?: string): Promise<OAuthTokenResult>;
 
-  getOAuthToken(): Promise<string | null>;
+  getOAuthToken(key?: string): Promise<string | null>;
 
-  clearOAuthToken(): Promise<void>;
+  clearOAuthToken(key?: string): Promise<void>;
 
   // download file
   downloadFile(filename: string, data: string): Promise<void>;

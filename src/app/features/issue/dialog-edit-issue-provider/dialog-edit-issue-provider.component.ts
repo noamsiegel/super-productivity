@@ -205,6 +205,7 @@ export class DialogEditIssueProviderComponent {
   }
 
   constructor() {
+    this._ensureOAuthTokenKeyForNewPluginProvider();
     this._initOAuthAndOptions().catch((err) => {
       IssueLog.err(
         '[DialogEditIssueProvider] OAuth init failed',
@@ -237,7 +238,8 @@ export class DialogEditIssueProviderComponent {
     }
   }
 
-  cancel(): void {
+  async cancel(): Promise<void> {
+    await this._clearUnsavedOAuthTokens();
     this._matDialogRef.close();
   }
 
@@ -368,7 +370,11 @@ export class DialogEditIssueProviderComponent {
     }
     this.isOAuthConnecting.set(true);
     try {
-      await this._pluginBridge.startOAuthFlow(pluginId, oauthConfig);
+      await this._pluginBridge.startOAuthFlow(
+        pluginId,
+        oauthConfig,
+        this._getOAuthTokenKey(),
+      );
     } catch (e) {
       const detail = (e instanceof Error ? e.message : String(e))
         .replace(/\s+/g, ' ')
@@ -398,7 +404,7 @@ export class DialogEditIssueProviderComponent {
     if (!pluginId) {
       return;
     }
-    await this._pluginBridge.clearOAuthTokens(pluginId);
+    await this._pluginBridge.clearOAuthTokens(pluginId, this._getOAuthTokenKey());
     this.isOAuthConnected.set(false);
   }
 
@@ -540,6 +546,55 @@ export class DialogEditIssueProviderComponent {
       };
     }
     return { ...model, pluginConfig: migrated } as Partial<IssueProvider>;
+  }
+
+  private _ensureOAuthTokenKeyForNewPluginProvider(): void {
+    if (this.isEdit || !this._pluginRegistry.hasProvider(this.issueProviderKey)) {
+      return;
+    }
+    const configFields = this._pluginRegistry.getConfigFields(this.issueProviderKey);
+    if (!configFields.some((f) => f.type === 'oauthButton')) {
+      return;
+    }
+    const pluginConfig =
+      ((this.model as { pluginConfig?: Record<string, unknown> }).pluginConfig as
+        | Record<string, unknown>
+        | undefined) ?? {};
+    this.model = {
+      ...this.model,
+      pluginConfig: {
+        ...pluginConfig,
+        oauthTokenKey: this.model.id,
+      },
+    } as Partial<IssueProvider>;
+  }
+
+  private _getOAuthTokenKey(): string | undefined {
+    const pluginConfig = (this.model as { pluginConfig?: Record<string, unknown> })
+      .pluginConfig;
+    const key = pluginConfig?.['oauthTokenKey'];
+    return typeof key === 'string' && key.length > 0 ? key : undefined;
+  }
+
+  private async _clearUnsavedOAuthTokens(): Promise<void> {
+    const oauthTokenKey = this._getOAuthTokenKey();
+    if (
+      this.isEdit ||
+      !oauthTokenKey ||
+      oauthTokenKey !== this.model.id ||
+      !this._pluginRegistry.hasProvider(this.issueProviderKey)
+    ) {
+      return;
+    }
+    const pluginId = this._pluginRegistry.getProvider(this.issueProviderKey)?.pluginId;
+    if (!pluginId) {
+      return;
+    }
+    try {
+      await this._pluginBridge.clearOAuthTokens(pluginId, oauthTokenKey);
+    } catch (e) {
+      IssueLog.err('OAuth cleanup failed', { message: String(e).slice(0, 200) });
+    }
   }
 
   private _getDefaultPluginConfig(): Record<string, unknown> {
@@ -754,6 +809,7 @@ export class DialogEditIssueProviderComponent {
     }
     const hasTokens = await this._pluginBridge.restoreAndCheckOAuthTokens(
       provider.pluginId,
+      this._getOAuthTokenKey(),
     );
     this.isOAuthConnected.set(hasTokens);
     if (hasTokens) {

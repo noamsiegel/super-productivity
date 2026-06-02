@@ -596,18 +596,18 @@ export class PluginAPI implements PluginAPIInterface {
     return this.#pluginI18nService.getCurrentLanguage();
   }
 
-  async startOAuthFlow(config: OAuthFlowConfig): Promise<OAuthTokenResult> {
+  async startOAuthFlow(config: OAuthFlowConfig, key?: string): Promise<OAuthTokenResult> {
     PluginLog.log(`Plugin ${this.#pluginId} requested OAuth flow`);
-    return this.#boundMethods.startOAuthFlow(config);
+    return this.#boundMethods.startOAuthFlow(config, key);
   }
 
-  async getOAuthToken(): Promise<string | null> {
-    return this.#boundMethods.getOAuthToken();
+  async getOAuthToken(key?: string): Promise<string | null> {
+    return this.#boundMethods.getOAuthToken(key);
   }
 
-  async clearOAuthToken(): Promise<void> {
+  async clearOAuthToken(key?: string): Promise<void> {
     PluginLog.log(`Plugin ${this.#pluginId} requested OAuth token clear`);
-    return this.#boundMethods.clearOAuthToken();
+    return this.#boundMethods.clearOAuthToken(key);
   }
 
   /**

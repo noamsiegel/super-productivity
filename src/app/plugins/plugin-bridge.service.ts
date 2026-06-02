@@ -276,9 +276,9 @@ export class PluginBridgeService implements OnDestroy {
     registerConfigHandler: (handler: () => void) => void;
     registerIssueProvider: (definition: IssueProviderPluginDefinition) => void;
     unregisterIssueProvider: () => void;
-    startOAuthFlow: (config: OAuthFlowConfig) => Promise<OAuthTokenResult>;
-    getOAuthToken: () => Promise<string | null>;
-    clearOAuthToken: () => Promise<void>;
+    startOAuthFlow: (config: OAuthFlowConfig, key?: string) => Promise<OAuthTokenResult>;
+    getOAuthToken: (key?: string) => Promise<string | null>;
+    clearOAuthToken: (key?: string) => Promise<void>;
     translate: (key: string, params?: Record<string, string | number>) => string;
     formatDate: (date: Date | string | number, format: PluginDateFormat) => string;
     getCurrentLanguage: () => string;
@@ -363,15 +363,21 @@ export class PluginBridgeService implements OnDestroy {
       },
 
       // OAuth
-      startOAuthFlow: (config: OAuthFlowConfig): Promise<OAuthTokenResult> =>
-        this._pluginOAuthBridge.startOAuthFlow(pluginId, config),
-      getOAuthToken: (): Promise<string | null> =>
+      startOAuthFlow: (
+        config: OAuthFlowConfig,
+        key?: string,
+      ): Promise<OAuthTokenResult> =>
+        this._pluginOAuthBridge.startOAuthFlow(
+          this._oauthStorageId(pluginId, key),
+          config,
+        ),
+      getOAuthToken: (key?: string): Promise<string | null> =>
         this._pluginOAuthBridge.getOAuthToken(
-          pluginId,
+          this._oauthStorageId(pluginId, key),
           this._getOAuthConfigForPlugin(pluginId),
         ),
-      clearOAuthToken: (): Promise<void> =>
-        this._pluginOAuthBridge.clearOAuthTokens(pluginId),
+      clearOAuthToken: (key?: string): Promise<void> =>
+        this._pluginOAuthBridge.clearOAuthTokens(this._oauthStorageId(pluginId, key)),
 
       // i18n
       translate: (key: string, params?: Record<string, string | number>): string =>
@@ -489,19 +495,27 @@ export class PluginBridgeService implements OnDestroy {
   async startOAuthFlow(
     pluginId: string,
     config: OAuthFlowConfig,
+    key?: string,
   ): Promise<OAuthTokenResult> {
-    return this._pluginOAuthBridge.startOAuthFlow(pluginId, config);
+    return this._pluginOAuthBridge.startOAuthFlow(
+      this._oauthStorageId(pluginId, key),
+      config,
+    );
   }
 
-  async clearOAuthTokens(pluginId: string): Promise<void> {
-    return this._pluginOAuthBridge.clearOAuthTokens(pluginId);
+  async clearOAuthTokens(pluginId: string, key?: string): Promise<void> {
+    return this._pluginOAuthBridge.clearOAuthTokens(this._oauthStorageId(pluginId, key));
   }
 
-  async restoreAndCheckOAuthTokens(pluginId: string): Promise<boolean> {
+  async restoreAndCheckOAuthTokens(pluginId: string, key?: string): Promise<boolean> {
     return this._pluginOAuthBridge.restoreAndCheckOAuthTokens(
-      pluginId,
+      this._oauthStorageId(pluginId, key),
       this._getOAuthConfigForPlugin(pluginId),
     );
+  }
+
+  private _oauthStorageId(pluginId: string, key?: string): string {
+    return key ? `${pluginId}:${key}` : pluginId;
   }
 
   private _getOAuthConfigForPlugin(pluginId: string): OAuthFlowConfig | undefined {

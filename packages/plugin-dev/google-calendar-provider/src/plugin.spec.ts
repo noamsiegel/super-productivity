@@ -21,6 +21,32 @@ describe('Google Calendar Plugin', () => {
   });
 
   describe('OAuth config', () => {
+    it('communicates that OAuth is scoped to this connected Google account', () => {
+      const oauthField = definition.configFields.find((field) => field.key === 'oauth');
+      const readCalendarsField = definition.configFields.find(
+        (field) => field.key === 'readCalendarIds',
+      );
+      const writeCalendarField = definition.configFields.find(
+        (field) => field.key === 'writeCalendarId',
+      );
+
+      expect(oauthField?.label).toContain('switch this Google account');
+      expect(readCalendarsField?.description).toContain(
+        'this connected Google account',
+      );
+      expect(writeCalendarField?.description).toContain(
+        'Add another Google Calendar provider',
+      );
+    });
+
+    it('uses provider-specific OAuth token keys when configured', async () => {
+      await definition.getHeaders({ oauthTokenKey: 'provider-2' });
+
+      expect((globalThis as any).PluginAPI.getOAuthToken).toHaveBeenCalledWith(
+        'provider-2',
+      );
+    });
+
     it('does not expose a browser web OAuth client', () => {
       const oauthField = definition.configFields.find((field) => field.key === 'oauth');
       const oauthConfig = oauthField?.oauthConfig;

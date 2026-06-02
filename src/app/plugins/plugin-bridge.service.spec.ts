@@ -41,6 +41,7 @@ import { Log } from '../core/log';
 import { updateGlobalConfigSection } from '../features/config/store/global-config.actions';
 import { PluginDialogComponent } from './ui/plugin-dialog/plugin-dialog.component';
 import { T } from '../t.const';
+import { PluginOAuthBridgeService } from './oauth/plugin-oauth-bridge.service';
 
 describe('PluginBridgeService - Counter Methods', () => {
   let service: PluginBridgeService;
@@ -290,8 +291,15 @@ describe('PluginBridgeService - Counter Methods', () => {
 describe('PluginBridgeService - dispatchAction privacy (#7619)', () => {
   let service: PluginBridgeService;
   let store: MockStore;
+  let oauthBridge: jasmine.SpyObj<PluginOAuthBridgeService>;
 
   beforeEach(() => {
+    oauthBridge = jasmine.createSpyObj<PluginOAuthBridgeService>(
+      'PluginOAuthBridgeService',
+      ['getOAuthToken'],
+    );
+    oauthBridge.getOAuthToken.and.resolveTo('access-token');
+
     TestBed.configureTestingModule({
       providers: [
         PluginBridgeService,
@@ -311,10 +319,16 @@ describe('PluginBridgeService - dispatchAction privacy (#7619)', () => {
         { provide: TranslateService, useValue: {} },
         { provide: SyncWrapperService, useValue: {} },
         { provide: GlobalThemeService, useValue: {} },
-        { provide: PluginIssueProviderRegistryService, useValue: {} },
+        {
+          provide: PluginIssueProviderRegistryService,
+          useValue: jasmine.createSpyObj('PluginIssueProviderRegistryService', [
+            'getRegisteredKey',
+          ]),
+        },
         { provide: IssueSyncAdapterRegistryService, useValue: {} },
         { provide: PluginHttpService, useValue: {} },
         { provide: DataInitService, useValue: {} },
+        { provide: PluginOAuthBridgeService, useValue: oauthBridge },
       ],
     });
 
@@ -350,6 +364,17 @@ describe('PluginBridgeService - dispatchAction privacy (#7619)', () => {
     });
 
     expect(Log.exportLogHistory()).toContain(updateGlobalConfigSection.type);
+  });
+
+  it('namespaces plugin OAuth tokens by optional provider key', async () => {
+    const bound = service.createBoundMethods('google-calendar-provider');
+
+    await bound.getOAuthToken('provider-2');
+
+    expect(oauthBridge.getOAuthToken).toHaveBeenCalledWith(
+      'google-calendar-provider:provider-2',
+      undefined,
+    );
   });
 });
 

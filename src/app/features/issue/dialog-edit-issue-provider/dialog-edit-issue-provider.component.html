@@ -117,6 +117,16 @@
               mat-stroked-button
               type="button"
               color="primary"
+              [disabled]="isOAuthConnecting()"
+              (click)="connectOAuth(btn.oauthConfig)"
+            >
+              <mat-icon>sync</mat-icon>
+              {{ btn.label }}
+            </button>
+            <button
+              mat-stroked-button
+              type="button"
+              color="primary"
               (click)="disconnectOAuth()"
             >
               <mat-icon>link_off</mat-icon>

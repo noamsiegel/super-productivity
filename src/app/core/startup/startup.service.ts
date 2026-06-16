@@ -227,22 +227,36 @@ export class StartupService {
       // If no state cache exists, check if this is truly a fresh instance
       // or if there's legacy v16 data waiting to be migrated
       if (!stateCache) {
-        // Check for legacy data - if it exists, don't show restore dialog
-        // The migration service will handle the legacy data
-        let hasLegacyData = false;
-        try {
-          hasLegacyData = await this._legacyPfDb.hasUsableEntityData();
-        } catch (e) {
-          // If legacy check fails, it means the database exists but can't be read
-          // The migration service will handle this error properly
-          Log.warn('StartupService: Legacy data check failed, skipping backup prompt', e);
-          hasLegacyData = true; // Assume there might be data, don't show backup dialog
-        }
+        // #7901: only consider a backup restore when the op-log is ALSO empty. A
+        // null state cache alone just means "no snapshot saved yet" — the op-log
+        // may still hold real operations the hydrator is concurrently replaying.
+        // Restoring then would be unnecessary (the hydrator loads that data) and
+        // would race the hydrator's replay against importCompleteBackup's
+        // destructive op-log replacement. Gating on an empty op-log restricts
+        // restore to a genuinely blank store (fresh install / evicted storage),
+        // where the hydrator has nothing to replay.
+        const lastSeq = await this._opLogStore.getLastSeq();
+        if (lastSeq === 0) {
+          // Check for legacy data - if it exists, don't show restore dialog
+          // The migration service will handle the legacy data
+          let hasLegacyData = false;
+          try {
+            hasLegacyData = await this._legacyPfDb.hasUsableEntityData();
+          } catch (e) {
+            // If legacy check fails, it means the database exists but can't be read
+            // The migration service will handle this error properly
+            Log.warn(
+              'StartupService: Legacy data check failed, skipping backup prompt',
+              e,
+            );
+            hasLegacyData = true; // Assume there might be data, don't show backup dialog
+          }
 
-        // Only offer to restore from backup if this is truly a fresh install
-        // (no state cache AND no legacy data)
-        if (!hasLegacyData) {
-          await this._localBackupService.askForFileStoreBackupIfAvailable();
+          // Only offer to restore from backup if this is truly a fresh install
+          // (no state cache, no op-log, and no legacy data)
+          if (!hasLegacyData) {
+            await this._localBackupService.askForFileStoreBackupIfAvailable();
+          }
         }
       }
       // trigger backup init after
@@ -353,46 +367,48 @@ export class StartupService {
   }
 
   private _requestPersistence(): void {
-    if (navigator.storage) {
-      // try to avoid data-loss
-      Promise.all([navigator.storage.persisted()])
-        .then(([persisted]) => {
-          if (!persisted) {
-            return navigator.storage.persist().then((granted) => {
-              if (granted) {
-                Log.log('Persistent store granted');
-              }
-              // NOTE: we never show this warning for native mobile apps or Electron,
-              // because persistence is managed by the OS and not subject to browser eviction.
-              // Also suppress during active onboarding to avoid confusing first-time users.
-              else if (
-                !this._platformService.isNative &&
-                !IS_ELECTRON &&
-                !OnboardingHintService.isOnboardingInProgress()
-              ) {
-                const msg = T.GLOBAL_SNACK.PERSISTENCE_DISALLOWED;
-                Log.warn('Persistence not allowed');
-                this._snackService.open({ msg });
-              }
-            });
-          } else {
-            Log.log('Persistence already allowed');
-            return;
-          }
-        })
-        .catch((e) => {
-          Log.log(e);
-          const err = e && e.toString ? e.toString() : 'UNKNOWN';
-          const msg = T.GLOBAL_SNACK.PERSISTENCE_ERROR;
-          this._snackService.open({
-            type: 'ERROR',
-            msg,
-            translateParams: {
-              err,
-            },
-          });
-        });
+    // A1 (#7925): always log the outcome so a #7892-style report carries the
+    // durability state of the WebView store. Snack gating below is unchanged.
+    const isNative = this._platformService.isNative;
+    if (!navigator.storage) {
+      Log.log('Persistence: navigator.storage unavailable', { isNative, IS_ELECTRON });
+      return;
     }
+    navigator.storage
+      .persisted()
+      .then((persisted) => {
+        if (persisted) {
+          Log.log('Persistence: already granted', { isNative, IS_ELECTRON });
+          return;
+        }
+        return navigator.storage.persist().then((granted) => {
+          Log.log('Persistence: persist() resolved', {
+            granted,
+            isNative,
+            IS_ELECTRON,
+          });
+          // Native + Electron persistence is OS-managed (not subject to browser
+          // eviction); also suppress during onboarding.
+          if (
+            !granted &&
+            !isNative &&
+            !IS_ELECTRON &&
+            !OnboardingHintService.isOnboardingInProgress()
+          ) {
+            Log.warn('Persistence not allowed');
+            this._snackService.open({ msg: T.GLOBAL_SNACK.PERSISTENCE_DISALLOWED });
+          }
+        });
+      })
+      .catch((e) => {
+        Log.log('Persistence: error', { isNative, IS_ELECTRON, error: e });
+        const err = e && e.toString ? e.toString() : 'UNKNOWN';
+        this._snackService.open({
+          type: 'ERROR',
+          msg: T.GLOBAL_SNACK.PERSISTENCE_ERROR,
+          translateParams: { err },
+        });
+      });
   }
 
   private _checkAvailableStorage(): void {

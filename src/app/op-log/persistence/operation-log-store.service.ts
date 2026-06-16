@@ -225,6 +225,15 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
   private _vectorClockCache: VectorClock | null = null;
 
   async init(): Promise<void> {
+    // Self-managing backends (e.g. SQLite) own their handle and create their own
+    // schema via the adapter — they need no WebView IndexedDB connection. Opening
+    // one would both leave the adapter's tables uncreated AND still touch the
+    // evictable WebView store this migration exists to escape. Only the
+    // adopt-connection (IndexedDB) backend opens/owns a connection here.
+    if (!this._adapter.adoptConnection) {
+      await this._adapter.init();
+      return;
+    }
     const db = await this._openDbWithRetry();
     db.addEventListener('close', () => {
       Log.warn(
@@ -1256,13 +1265,17 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
    * Migrated to route through `_adapter` (Phase A). Behavior is identical:
    * the adapter operates on the same connection adopted in `init()`.
    */
-  async saveImportBackup(state: unknown): Promise<void> {
+  async saveImportBackup(state: unknown): Promise<number> {
     await this._ensureInit();
+    const savedAt = Date.now();
     await this._adapter.put(STORE_NAMES.IMPORT_BACKUP, {
       id: SINGLETON_KEY,
       state,
-      savedAt: Date.now(),
+      savedAt,
     });
+    // Returned so callers can later confirm the (single-slot) backup is still
+    // the one they captured before restoring it — see BackupService. (#8107)
+    return savedAt;
   }
 
   /**

@@ -75,9 +75,14 @@ import { IS_ELECTRON } from '../../app.constants';
 import { OperationLogStoreService } from '../../op-log/persistence/operation-log-store.service';
 import { OperationLogSyncService } from '../../op-log/sync/operation-log-sync.service';
 import { SyncSessionValidationService } from '../../op-log/sync/sync-session-validation.service';
+import { SyncCycleGuardService } from '../../op-log/sync/sync-cycle-guard.service';
 import { WrappedProviderService } from '../../op-log/sync-providers/wrapped-provider.service';
 import { isSuperSyncWebSocketAccess } from '@sp/sync-providers/super-sync';
+import { isTransientNetworkError } from '@sp/sync-providers/http';
 import { HydrationStateService } from '../../op-log/apply/hydration-state.service';
+import type { UploadOutcome } from '../../op-log/core/types/sync-results.types';
+
+type CompletedUploadOutcome = Extract<UploadOutcome, { kind: 'completed' }>;
 
 /**
  * Identifies which error or UI path triggered a destructive forceUpload.
@@ -112,6 +117,7 @@ export class SyncWrapperService {
   private _opLogStore = inject(OperationLogStoreService);
   private _opLogSyncService = inject(OperationLogSyncService);
   private _sessionValidation = inject(SyncSessionValidationService);
+  private _syncCycleGuard = inject(SyncCycleGuardService);
   private _wrappedProvider = inject(WrappedProviderService);
   private _hydrationState = inject(HydrationStateService);
 
@@ -252,7 +258,15 @@ export class SyncWrapperService {
     first(),
   );
 
-  async sync(): Promise<SyncStatus | 'HANDLED_ERROR'> {
+  /**
+   * @param isUserTriggered  `true` when the sync was explicitly requested by the
+   *   user (sync button, saving sync config). Automatic syncs (app resume/focus,
+   *   interval, internal retries) pass `false` so that transient network failures
+   *   — common right after Android wakes from Doze, before sockets/DNS recover —
+   *   stay silent instead of flashing a self-healing "temporary network problem"
+   *   snackbar the user never asked about. The next sync cycle retries anyway.
+   */
+  async sync(isUserTriggered = false): Promise<SyncStatus | 'HANDLED_ERROR'> {
     // Block sync if encryption operation is in progress (password change, enable/disable)
     if (this._isEncryptionOperationInProgress$.getValue()) {
       SyncLog.log('Sync blocked: encryption operation in progress');
@@ -268,6 +282,19 @@ export class SyncWrapperService {
       return 'HANDLED_ERROR';
     }
     this._isSyncInProgress$.next(true);
+
+    // #8309: claim the in-tab sync cycle so the conflict-gate decision,
+    // setLastServerSeq, and the session-validation latch are serialized against
+    // the side channels (immediate upload / WS download). Both this claim and
+    // the re-entry check above are synchronous (no await between), so the
+    // check-and-set stays atomic. If a (short-lived) side channel is mid-cycle
+    // we skip rather than block — the next trigger retries. Released in the
+    // finally below.
+    if (!this._syncCycleGuard.tryBegin()) {
+      this._isSyncInProgress$.next(false);
+      SyncLog.log('Sync skipped: another sync cycle is in progress');
+      return 'HANDLED_ERROR';
+    }
     // Open before any async work — see `HydrationStateService.isInSyncWindow`.
     // Pass 0 to disable the failsafe: the `finally` block below is the
     // authoritative close, and a slow sync (provider I/O > 2s) would
@@ -275,9 +302,10 @@ export class SyncWrapperService {
     this._hydrationState.openSyncWindow(0);
     // Set SYNCING status so ImmediateUploadService knows not to interfere
     this._providerManager.setSyncStatus('SYNCING');
-    const result = await this._sync().finally(() => {
+    const result = await this._sync(isUserTriggered).finally(() => {
       this._isSyncInProgress$.next(false);
       this._hydrationState.closeSyncWindow();
+      this._syncCycleGuard.end();
       // Safeguard: if _sync() threw or completed without setting a final status,
       // reset from SYNCING to UNKNOWN_OR_CHANGED to avoid getting stuck in SYNCING state
       if (this._providerManager.isSyncInProgress) {
@@ -393,7 +421,7 @@ export class SyncWrapperService {
     this._superSyncWsService.disconnect();
   }
 
-  private async _sync(): Promise<SyncStatus | 'HANDLED_ERROR'> {
+  private async _sync(isUserTriggered: boolean): Promise<SyncStatus | 'HANDLED_ERROR'> {
     const providerId = await firstValueFrom(this.syncProviderId$);
     if (!providerId) {
       throw new Error('No Sync Provider for sync()');
@@ -403,11 +431,14 @@ export class SyncWrapperService {
     // validation failure during the session (download, upload, piggyback,
     // retry, USE_REMOTE force-download) flips the latch; the wrapper reads
     // it once before claiming IN_SYNC. (#7330)
-    return this._sessionValidation.withSession(() => this._syncBody(providerId));
+    return this._sessionValidation.withSession(() =>
+      this._syncBody(providerId, isUserTriggered),
+    );
   }
 
   private async _syncBody(
     providerId: SyncProviderId,
+    isUserTriggered: boolean,
   ): Promise<SyncStatus | 'HANDLED_ERROR'> {
     try {
       // PERF: For legacy sync providers (WebDAV, Dropbox, LocalFile), sync the vector clock
@@ -444,10 +475,20 @@ export class SyncWrapperService {
         );
       }
 
+      // Capture sync history BEFORE download. The SYNC_IMPORT conflict gate (both the
+      // download and piggyback-upload paths) uses this to decide whether a USE_LOCAL
+      // choice would overwrite a populated remote with throwaway pre-first-sync state.
+      // It MUST be read here, before this sync persists any synced ops, or the
+      // never-synced guard reads its own just-written state and disarms itself.
+      const isNeverSyncedAtSyncStart = !(await this._opLogSyncService.hasSyncedOps());
+
       // 1. Download remote ops first (important for fresh clients to receive data)
       const downloadResult = await this._opLogSyncService.downloadRemoteOps(
         syncCapableProvider,
-        isProviderSwitch ? { forceFromSeq0: true } : undefined,
+        {
+          forceFromSeq0: isProviderSwitch || undefined,
+          isNeverSynced: isNeverSyncedAtSyncStart,
+        },
       );
       // Auth is confirmed working if download didn't throw AuthFailSPError.
       // Reset here rather than only at InSync so early returns (cancelled,
@@ -468,8 +509,12 @@ export class SyncWrapperService {
       this._providerManager.setLastSyncedProviderId(providerId);
 
       // 2. Upload pending local ops
-      const uploadResult =
-        await this._opLogSyncService.uploadPendingOps(syncCapableProvider);
+      const uploadResult = await this._opLogSyncService.uploadPendingOps(
+        syncCapableProvider,
+        { isNeverSynced: isNeverSyncedAtSyncStart },
+      );
+      const completedUploadResults: CompletedUploadOutcome[] =
+        uploadResult.kind === 'completed' ? [uploadResult] : [];
       if (uploadResult.kind === 'completed') {
         SyncLog.log(
           `SyncWrapperService: Upload complete. uploaded=${uploadResult.uploadedCount}, piggybacked=${uploadResult.piggybackedOpsCount}`,
@@ -498,8 +543,28 @@ export class SyncWrapperService {
           `SyncWrapperService: Re-uploading ${pendingLwwOps} local-win op(s) from LWW ` +
             `(attempt ${lwwRetries}/${MAX_LWW_REUPLOAD_RETRIES})...`,
         );
-        const reuploadResult =
-          await this._opLogSyncService.uploadPendingOps(syncCapableProvider);
+        // Re-thread isNeverSyncedAtSyncStart (the snapshot captured BEFORE the
+        // initial upload ran) instead of letting uploadPendingOps re-read live
+        // state — the initial batch has already flipped hasSyncedOps() to true
+        // and a live read here would mis-classify a still-fresh client. Mirrors
+        // the orchestrator-snapshot rationale at the top of uploadPendingOps.
+        const reuploadResult = await this._opLogSyncService.uploadPendingOps(
+          syncCapableProvider,
+          { isNeverSynced: isNeverSyncedAtSyncStart },
+        );
+        if (reuploadResult.kind === 'cancelled') {
+          // Mirror the initial-upload cancel path: a cancelled LWW re-upload
+          // means downloaded localWinOpsCreated stay pending in the op-log.
+          // UNKNOWN_OR_CHANGED forces a retry on the next sync tick.
+          SyncLog.log(
+            'SyncWrapperService: LWW re-upload cancelled by user. Skipping remaining sync work.',
+          );
+          this._providerManager.setSyncStatus('UNKNOWN_OR_CHANGED');
+          return 'HANDLED_ERROR';
+        }
+        if (reuploadResult.kind === 'completed') {
+          completedUploadResults.push(reuploadResult);
+        }
         pendingLwwOps =
           reuploadResult.kind === 'completed' ? reuploadResult.localWinOpsCreated : 0;
       }
@@ -516,6 +581,9 @@ export class SyncWrapperService {
             'SyncWrapperService: Validation failed during sync (retry exhaustion path); reporting ERROR',
           );
           this._providerManager.setSyncStatus('ERROR');
+          return 'HANDLED_ERROR';
+        }
+        if (this._handlePermanentUploadRejections(completedUploadResults)) {
           return 'HANDLED_ERROR';
         }
         // Don't claim IN_SYNC — there are known unuploaded ops.
@@ -535,28 +603,7 @@ export class SyncWrapperService {
       }
 
       // 4. Check for permanent rejection failures
-      if (uploadResult.kind === 'completed' && uploadResult.permanentRejectionCount > 0) {
-        const hasPayloadError = uploadResult.rejectedOps.some(
-          (r) =>
-            r.error?.includes('Payload too complex') ||
-            r.error?.includes('Payload too large'),
-        );
-
-        if (hasPayloadError) {
-          SyncLog.err(
-            'SyncWrapperService: Upload rejected - payload too large/complex',
-            uploadResult.rejectedOps,
-          );
-          this._providerManager.setSyncStatus('ERROR');
-          alertDialog(this._translateService.instant(T.F.SYNC.S.ERROR_PAYLOAD_TOO_LARGE));
-          return 'HANDLED_ERROR';
-        }
-
-        SyncLog.err(
-          `SyncWrapperService: Upload had ${uploadResult.permanentRejectionCount} permanent rejection(s), not marking as IN_SYNC`,
-          uploadResult.rejectedOps,
-        );
-        this._providerManager.setSyncStatus('ERROR');
+      if (this._handlePermanentUploadRejections(completedUploadResults)) {
         return 'HANDLED_ERROR';
       }
 
@@ -593,7 +640,14 @@ export class SyncWrapperService {
 
       return didChange ? SyncStatus.UpdateRemote : SyncStatus.InSync;
     } catch (error) {
-      SyncLog.err(error);
+      // DecryptNoPasswordError is expected control flow, not a failure: it signals the
+      // app to prompt for the encryption password (handled below). The download/upload
+      // service already logged it at the right severity — quiet for a fresh-client
+      // onboarding prompt, loud for the dropped-credential signature. Re-logging it here
+      // at error level would re-raise the very noise that scoping was meant to remove.
+      if (!(error instanceof DecryptNoPasswordError)) {
+        SyncLog.err(error);
+      }
 
       // Reset consecutive SuperSync auth failure counter for non-auth errors.
       // Only AuthFailSPError for SuperSync should accumulate the counter.
@@ -789,23 +843,45 @@ export class SyncWrapperService {
           config: { duration: 15000 },
         });
         return 'HANDLED_ERROR';
-      } else if (this._isTimeoutError(error)) {
-        this._snackService.open({
-          msg: T.F.SYNC.S.TIMEOUT_ERROR,
-          type: 'ERROR',
-          config: { duration: 12000 },
-          translateParams: {
-            suggestion:
-              'Large sync operations may take up to 90 seconds. Please try again.',
-          },
-        });
-        return 'HANDLED_ERROR';
-      } else if (error instanceof NetworkUnavailableSPError) {
+      } else if (
+        error instanceof NetworkUnavailableSPError ||
+        isTransientNetworkError(error)
+      ) {
+        // Transient + self-healing (the next sync cycle retries). SuperSync
+        // maps connectivity failures to NetworkUnavailableSPError; file-based
+        // providers (Dropbox/WebDAV) surface them as generic errors instead, so
+        // isTransientNetworkError() catches those too (e.g. UnknownHostException,
+        // "could not connect to the server") — provider-agnostic.
+        //
+        // Only surface a snack when the user explicitly asked to sync; for
+        // automatic syncs (notably the auto-sync fired on Android resume, before
+        // sockets/DNS recover from Doze) stay silent to avoid a snack that
+        // flashes and vanishes on its own.
         this._providerManager.setSyncStatus('UNKNOWN_OR_CHANGED');
-        this._snackService.open({
-          msg: T.F.SYNC.S.NETWORK_ERROR,
-          type: 'WARNING',
-        });
+        if (isUserTriggered) {
+          this._snackService.open({
+            msg: T.F.SYNC.S.NETWORK_ERROR,
+            type: 'WARNING',
+          });
+        }
+        return 'HANDLED_ERROR';
+      } else if (this._isTimeoutError(error)) {
+        // Like transient network failures, a sync timeout is self-healing (the
+        // next cycle retries) and its "Please try again" message only makes
+        // sense for someone actively waiting. Structured native transport
+        // timeouts are handled by the network branch above so status is marked
+        // UNKNOWN_OR_CHANGED consistently.
+        if (isUserTriggered) {
+          this._snackService.open({
+            msg: T.F.SYNC.S.TIMEOUT_ERROR,
+            type: 'ERROR',
+            config: { duration: 12000 },
+            translateParams: {
+              suggestion:
+                'Large sync operations may take up to 90 seconds. Please try again.',
+            },
+          });
+        }
         return 'HANDLED_ERROR';
       } else if (this._isPermissionError(error)) {
         this._snackService.open({
@@ -840,6 +916,38 @@ export class SyncWrapperService {
     }
   }
 
+  private _handlePermanentUploadRejections(
+    uploadResults: readonly CompletedUploadOutcome[],
+  ): boolean {
+    const rejectedResult = uploadResults.find((r) => r.permanentRejectionCount > 0);
+    if (!rejectedResult) {
+      return false;
+    }
+
+    const hasPayloadError = rejectedResult.rejectedOps.some(
+      (r) =>
+        r.error?.includes('Payload too complex') ||
+        r.error?.includes('Payload too large'),
+    );
+
+    if (hasPayloadError) {
+      SyncLog.err(
+        'SyncWrapperService: Upload rejected - payload too large/complex',
+        rejectedResult.rejectedOps,
+      );
+      this._providerManager.setSyncStatus('ERROR');
+      alertDialog(this._translateService.instant(T.F.SYNC.S.ERROR_PAYLOAD_TOO_LARGE));
+      return true;
+    }
+
+    SyncLog.err(
+      `SyncWrapperService: Upload had ${rejectedResult.permanentRejectionCount} permanent rejection(s), not marking as IN_SYNC`,
+      rejectedResult.rejectedOps,
+    );
+    this._providerManager.setSyncStatus('ERROR');
+    return true;
+  }
+
   async forceUpload(triggerSource: ForceUploadTriggerSource = 'unknown'): Promise<void> {
     if (!this._c(this._translateService.instant(T.F.SYNC.C.FORCE_UPLOAD))) {
       return;
@@ -855,6 +963,17 @@ export class SyncWrapperService {
     // download/decrypt old data with a potentially different encryption key.
     // This is critical when forceUpload is triggered after password change.
     await this.runWithSyncBlocked(async () => {
+      // #8309: claim the sync cycle so this flow's setLastServerSeq bookkeeping
+      // and session-validation latch are isolated from the immediate-upload /
+      // WS-download side channels, mirroring _forceDownload. runWithSyncBlocked
+      // has already drained any main sync and set isEncryptionOperationInProgress
+      // (which the side channels honour), so the only thing that could hold the
+      // guard here is a short-lived side channel; skip-and-let-the-user-retry
+      // rather than block.
+      if (!this._syncCycleGuard.tryBegin()) {
+        SyncLog.log('Force upload skipped: another sync cycle is in progress');
+        return;
+      }
       try {
         const rawProvider = this._providerManager.getActiveProvider();
         const syncCapableProvider =
@@ -877,6 +996,8 @@ export class SyncWrapperService {
           msg: errStr,
           type: 'ERROR',
         });
+      } finally {
+        this._syncCycleGuard.end();
       }
     });
   }
@@ -884,42 +1005,60 @@ export class SyncWrapperService {
   private async _forceDownload(): Promise<void> {
     SyncLog.log('SyncWrapperService: forceDownload called - downloading remote state');
 
+    await this.runWithSyncBlocked(async () => {
+      // #8309: claim the sync cycle so this flow's conflict-gate / session
+      // latch are isolated from the immediate-upload / WS-download side
+      // channels. runWithSyncBlocked has already drained any main sync and set
+      // isEncryptionOperationInProgress, so the only thing that could hold the
+      // guard here is a short-lived side channel; skip-and-let-the-user-retry
+      // rather than block.
+      if (!this._syncCycleGuard.tryBegin()) {
+        SyncLog.log('Force download skipped: another sync cycle is in progress');
+        return;
+      }
+      try {
+        await this._forceDownloadInner();
+      } finally {
+        this._syncCycleGuard.end();
+      }
+    });
+  }
+
+  private async _forceDownloadInner(): Promise<void> {
     // Open a session-validation scope — read after forceDownloadRemoteState
     // returns so a corrupt downloaded state is reported as ERROR. (#7330)
-    await this.runWithSyncBlocked(() =>
-      this._sessionValidation.withSession(async () => {
-        try {
-          const rawProvider = this._providerManager.getActiveProvider();
-          const syncCapableProvider =
-            await this._wrappedProvider.getOperationSyncCapable(rawProvider);
+    await this._sessionValidation.withSession(async () => {
+      try {
+        const rawProvider = this._providerManager.getActiveProvider();
+        const syncCapableProvider =
+          await this._wrappedProvider.getOperationSyncCapable(rawProvider);
 
-          if (!syncCapableProvider) {
-            SyncLog.warn(
-              'SyncWrapperService: Cannot force download - provider not available',
-            );
-            return;
-          }
-
-          await this._opLogSyncService.forceDownloadRemoteState(syncCapableProvider);
-          if (this._sessionValidation.hasFailed()) {
-            SyncLog.err(
-              'SyncWrapperService: Force download applied but post-sync validation failed; reporting ERROR',
-            );
-            this._providerManager.setSyncStatus('ERROR');
-          } else {
-            this._providerManager.setSyncStatus('IN_SYNC');
-          }
-          SyncLog.log('SyncWrapperService: Force download complete');
-        } catch (error) {
-          SyncLog.err('SyncWrapperService: Force download failed:', error);
-          const errStr = getSyncErrorStr(error);
-          this._snackService.open({
-            msg: errStr,
-            type: 'ERROR',
-          });
+        if (!syncCapableProvider) {
+          SyncLog.warn(
+            'SyncWrapperService: Cannot force download - provider not available',
+          );
+          return;
         }
-      }),
-    );
+
+        await this._opLogSyncService.forceDownloadRemoteState(syncCapableProvider);
+        if (this._sessionValidation.hasFailed()) {
+          SyncLog.err(
+            'SyncWrapperService: Force download applied but post-sync validation failed; reporting ERROR',
+          );
+          this._providerManager.setSyncStatus('ERROR');
+        } else {
+          this._providerManager.setSyncStatus('IN_SYNC');
+        }
+        SyncLog.log('SyncWrapperService: Force download complete');
+      } catch (error) {
+        SyncLog.err('SyncWrapperService: Force download failed:', error);
+        const errStr = getSyncErrorStr(error);
+        this._snackService.open({
+          msg: errStr,
+          type: 'ERROR',
+        });
+      }
+    });
   }
 
   async configuredAuthForSyncProviderIfNecessary(

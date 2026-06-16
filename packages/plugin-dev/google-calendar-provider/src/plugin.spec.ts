@@ -21,6 +21,32 @@ describe('Google Calendar Plugin', () => {
   });
 
   describe('OAuth config', () => {
+    it('communicates that OAuth is scoped to this connected Google account', () => {
+      const oauthField = definition.configFields.find((field) => field.key === 'oauth');
+      const readCalendarsField = definition.configFields.find(
+        (field) => field.key === 'readCalendarIds',
+      );
+      const writeCalendarField = definition.configFields.find(
+        (field) => field.key === 'writeCalendarId',
+      );
+
+      expect(oauthField?.label).toContain('switch this Google account');
+      expect(readCalendarsField?.description).toContain(
+        'this connected Google account',
+      );
+      expect(writeCalendarField?.description).toContain(
+        'Add another Google Calendar provider',
+      );
+    });
+
+    it('uses provider-specific OAuth token keys when configured', async () => {
+      await definition.getHeaders({ oauthTokenKey: 'provider-2' });
+
+      expect((globalThis as any).PluginAPI.getOAuthToken).toHaveBeenCalledWith(
+        'provider-2',
+      );
+    });
+
     it('does not expose a browser web OAuth client', () => {
       const oauthField = definition.configFields.find((field) => field.key === 'oauth');
       const oauthConfig = oauthField?.oauthConfig;
@@ -336,6 +362,71 @@ describe('Google Calendar Plugin', () => {
       expect(body.end.date).toBeDefined();
       expect(body.start.dateTime).toBeUndefined();
       expect(result.issueId).toBe('test-cal::new-event-1');
+    });
+  });
+
+  describe('getNewIssuesForBacklog', () => {
+    const makeEvent = (over: Record<string, unknown>): Record<string, unknown> => ({
+      id: 'real-1',
+      summary: 'Real meeting',
+      status: 'confirmed',
+      start: { dateTime: '2026-05-14T15:00:00Z' },
+      end: { dateTime: '2026-05-14T16:00:00Z' },
+      ...over,
+    });
+
+    // #8171: with auto-time-block on, scheduling a task writes a mirror event to
+    // Google Calendar. When the read calendar overlaps the time-block calendar,
+    // that mirror is fetched back and must NOT surface as a separate agenda event
+    // (it would duplicate the local task that created it).
+    it('excludes SP auto-time-block mirror events tagged with spTaskId', async () => {
+      const mockHttp = {
+        get: vi.fn().mockResolvedValue({
+          items: [
+            makeEvent({}),
+            makeEvent({
+              id: 'spdeadbeef',
+              summary: 'My Scheduled Task',
+              extendedProperties: { private: { spTaskId: 'task-1' } },
+            }),
+          ],
+        }),
+        post: vi.fn(),
+        put: vi.fn(),
+        patch: vi.fn(),
+        delete: vi.fn(),
+      };
+
+      const results = await definition.getNewIssuesForBacklog!(
+        { readCalendarIds: ['primary'] } as any,
+        mockHttp as any,
+      );
+
+      expect(results.map((r) => r.title)).toEqual(['Real meeting']);
+      expect(results.some((r) => r.id.includes('spdeadbeef'))).toBe(false);
+    });
+
+    it('keeps regular events that have unrelated extendedProperties', async () => {
+      const mockHttp = {
+        get: vi.fn().mockResolvedValue({
+          items: [
+            makeEvent({
+              extendedProperties: { private: { someOtherApp: 'x' } },
+            }),
+          ],
+        }),
+        post: vi.fn(),
+        put: vi.fn(),
+        patch: vi.fn(),
+        delete: vi.fn(),
+      };
+
+      const results = await definition.getNewIssuesForBacklog!(
+        { readCalendarIds: ['primary'] } as any,
+        mockHttp as any,
+      );
+
+      expect(results).toHaveLength(1);
     });
   });
 

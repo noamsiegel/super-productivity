@@ -12,7 +12,6 @@ import android.util.Log
 import android.view.View
 import android.webkit.WebView
 import android.widget.Toast
-import androidx.activity.addCallback
 import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import com.anggrayudi.storage.SimpleStorageHelper
 import com.getcapacitor.BridgeActivity
@@ -175,17 +174,6 @@ class CapacitorMainActivity : BridgeActivity() {
         WebViewCompatibilityChecker.recordSuccessfulLoad(this, webViewCompatibility?.majorVersion)
 
 
-        // Register OnBackPressedCallback to handle back button press
-        onBackPressedDispatcher.addCallback(this) {
-            Log.v("TW", "onBackPressed ${webView.canGoBack()}")
-            if (webView.canGoBack()) {
-                webView.goBack()
-            } else {
-                isEnabled = false
-                onBackPressedDispatcher.onBackPressed()
-            }
-        }
-
         // Handle keyboard visibility changes
         val rootView = findViewById<View>(android.R.id.content)
         rootView.viewTreeObserver.addOnGlobalLayoutListener {
@@ -197,9 +185,11 @@ class CapacitorMainActivity : BridgeActivity() {
             if (keypadHeight > screenHeight * 0.15) {
                 // keyboard is opened
                 callJSInterfaceFunctionIfExists("next", "isKeyboardShown$", "true")
+                callJSInterfaceFunctionIfExists("next", "keyboardHeightPx$", keypadHeight.toString())
             } else {
                 // keyboard is closed
                 callJSInterfaceFunctionIfExists("next", "isKeyboardShown$", "false")
+                callJSInterfaceFunctionIfExists("next", "keyboardHeightPx$", "0")
             }
         }
 

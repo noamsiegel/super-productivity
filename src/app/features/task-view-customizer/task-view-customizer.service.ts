@@ -1,12 +1,13 @@
 import { Injectable, signal, inject, effect } from '@angular/core';
-import { Observable, animationFrameScheduler, combineLatest } from 'rxjs';
-import { map, observeOn, take } from 'rxjs/operators';
+import { Observable, animationFrameScheduler, combineLatest, of } from 'rxjs';
+import { map, observeOn, switchMap, take } from 'rxjs/operators';
 import { TaskWithSubTasks } from '../tasks/task.model';
 import { selectAllProjects } from '../project/store/project.selectors';
 import { selectAllTags } from './../tag/store/tag.reducer';
 import { Store } from '@ngrx/store';
 import { Project } from '../project/project.model';
 import { Tag } from '../tag/tag.model';
+import { TODAY_TAG } from '../tag/tag.const';
 import { takeUntilDestroyed, toObservable, toSignal } from '@angular/core/rxjs-interop';
 import { computed } from '@angular/core';
 import { getDbDateStr } from '../../util/get-db-date-str';
@@ -15,6 +16,7 @@ import { WorkContextService } from '../work-context/work-context.service';
 import { WorkContextType } from '../work-context/work-context.model';
 import { ProjectService } from '../project/project.service';
 import { TagService } from '../tag/tag.service';
+import { MenuTreeService } from '../menu-tree/menu-tree.service';
 import {
   SortOption,
   CustomizerContextState,
@@ -40,6 +42,12 @@ const GROUP_OPTIONS_NO_PROJECT = OPTIONS.group.list.filter(
   (opt) => opt.type !== GROUP_OPTION_TYPE.project,
 );
 
+/** Result of {@link TaskViewCustomizerService.customizeUndoneTasks}. */
+export interface CustomizedUndoneTasks {
+  list: TaskWithSubTasks[];
+  grouped?: Record<string, TaskWithSubTasks[]>;
+}
+
 @Injectable({ providedIn: 'root' })
 export class TaskViewCustomizerService {
   private store = inject(Store);
@@ -47,6 +55,7 @@ export class TaskViewCustomizerService {
   private _dateAdapter = inject(DateAdapter);
   private _projectService = inject(ProjectService);
   private _tagService = inject(TagService);
+  private _menuTreeService = inject(MenuTreeService);
   private _languageService = inject(LanguageService);
   private _translateService = inject(TranslateService);
   private _collator: Intl.Collator | null = null;
@@ -93,7 +102,7 @@ export class TaskViewCustomizerService {
         const stored = this._stateByContext[this._currentContextKey];
         this.selectedSort.set(stored?.sort ?? DEFAULT_OPTIONS.sort);
         this.selectedGroup.set(this._sanitizeGroupForContext(stored?.group, activeType));
-        this.selectedFilter.set(stored?.filter ?? DEFAULT_OPTIONS.filter);
+        this.selectedFilter.set(this._sanitizeFilter(stored?.filter));
         this.collapsedGroupIds.set(stored?.collapsedGroupIds ?? []);
       });
 
@@ -163,17 +172,31 @@ export class TaskViewCustomizerService {
     return stored;
   }
 
-  customizeUndoneTasks(undoneTasks$: Observable<TaskWithSubTasks[]>): Observable<{
-    list: TaskWithSubTasks[];
-    grouped?: Record<string, TaskWithSubTasks[]>;
-  }> {
+  // Unlike _sanitizeGroupForContext (which passes the stored value through),
+  // re-resolve the option from the current OPTIONS.filter.list and keep only the
+  // user's `preset`. The persisted `label` can be stale after a translation-key
+  // change (the panel renders selectedFilter().label directly), so we always
+  // adopt the current label; an unknown stored `type` falls back to the default.
+  private _sanitizeFilter(stored: FilterOption | undefined): FilterOption {
+    if (!stored) return DEFAULT_OPTIONS.filter;
+
+    const currentFilter = OPTIONS.filter.list.find(
+      (option) => option.type === stored.type,
+    );
+    return currentFilter
+      ? { ...currentFilter, preset: stored.preset ?? null }
+      : DEFAULT_OPTIONS.filter;
+  }
+
+  customizeUndoneTasks(
+    undoneTasks$: Observable<TaskWithSubTasks[]>,
+  ): Observable<CustomizedUndoneTasks> {
     return combineLatest([
       undoneTasks$,
       toObservable(this.selectedSort),
       toObservable(this.selectedGroup),
       toObservable(this.selectedFilter),
     ]).pipe(
-      observeOn(animationFrameScheduler),
       map(([tasks, sort, group, filter]) => {
         const normalizedFilterVal = filter.preset?.trim();
         const filterValueToUse = normalizedFilterVal ?? '';
@@ -183,7 +206,7 @@ export class TaskViewCustomizerService {
         const isDefaultGroup = !group.type;
 
         if (isDefaultFilter && isDefaultSort && isDefaultGroup) {
-          return { list: tasks };
+          return { result: { list: tasks }, isDefault: true };
         }
 
         const filtered = isDefaultFilter
@@ -196,8 +219,20 @@ export class TaskViewCustomizerService {
           ? this.applyGrouping(sorted, group.type)
           : undefined;
 
-        return { list: sorted, grouped };
+        return { result: { list: sorted, grouped }, isDefault: false };
       }),
+      // Emit the default (uncustomized) list synchronously, but keep the
+      // customized path on the animation-frame scheduler. The customized branch
+      // does heavier sort/group/filter work and is driven by the customizer
+      // signals (`toObservable(selectedSort/Group/Filter)`); deferring it
+      // batches the rapid emissions that fire when switching work context (the
+      // original reason this frame-defer was added, commit fddedf3fa6). The
+      // default branch is store-driven only — emitting it on the same tick drops
+      // the extra frame between a drag-drop dispatch and the list re-render that
+      // otherwise surfaces as a snap-back flicker on drop.
+      switchMap(({ result, isDefault }) =>
+        isDefault ? of(result) : of(result).pipe(observeOn(animationFrameScheduler)),
+      ),
     );
   }
 
@@ -277,41 +312,43 @@ export class TaskViewCustomizerService {
       return collator.compare(a, b) * multiplier;
     };
 
-    const sortByTagTitle = (a: TaskWithSubTasks, b: TaskWithSubTasks): number => {
-      // Helper function to get the first tag title from a task
-      const getFirstTagTitle = (t: TaskWithSubTasks): string | null => {
-        const titles = t.tagIds
-          .map((id) => this._allTags.find((tag) => tag.id === id)?.title)
-          .filter((v) => typeof v === 'string');
-
-        return titles.sort(sortByTitle)[0] ?? null;
-      };
-
-      const aTitle = getFirstTagTitle(a);
-      const bTitle = getFirstTagTitle(b);
-
-      // If both with tags
-      if (aTitle && bTitle) {
-        // If same - sort by task title
-        if (aTitle === bTitle) return sortByTitle(a.title, b.title, factor);
-
-        // Sort by tag title
-        return sortByTitle(aTitle, bTitle, factor);
-      }
-
-      // If both without tags - sort by task title
-      if (!aTitle && !bTitle) return sortByTitle(a.title, b.title, factor);
-
-      // If one task has a tag title, give it priority
-      return aTitle ? -1 * factor : 1 * factor;
-    };
-
     switch (sortType) {
       case SORT_OPTION_TYPE.name:
         return tasksCopy.sort((a, b) => sortByTitle(a.title, b.title, factor));
 
-      case SORT_OPTION_TYPE.tag:
-        return tasksCopy.sort(sortByTagTitle);
+      case SORT_OPTION_TYPE.tag: {
+        // Order tasks by their tag's position in the sidebar (menu-tree) order so
+        // sorting matches the tag-toggle menu instead of going alphabetical. A
+        // task is placed by its highest-priority tag (lowest sidebar index). (#8400)
+        const tagOrderIndex = this._getTagOrderIndexMap();
+        const getPrimaryTagOrder = (t: TaskWithSubTasks): number | null => {
+          let min: number | null = null;
+          for (const id of t.tagIds) {
+            const idx = tagOrderIndex.get(id);
+            if (idx === undefined) continue;
+            if (min === null || idx < min) min = idx;
+          }
+          return min;
+        };
+
+        return tasksCopy.sort((a, b) => {
+          const aOrder = getPrimaryTagOrder(a);
+          const bOrder = getPrimaryTagOrder(b);
+
+          if (aOrder !== null && bOrder !== null) {
+            // Same primary tag - fall back to task title
+            if (aOrder === bOrder) return sortByTitle(a.title, b.title, factor);
+            return (aOrder - bOrder) * factor;
+          }
+
+          // Both untagged - sort by task title
+          if (aOrder === null && bOrder === null)
+            return sortByTitle(a.title, b.title, factor);
+
+          // Tagged tasks come before untagged ones
+          return aOrder !== null ? -1 * factor : 1 * factor;
+        });
+      }
 
       case SORT_OPTION_TYPE.creationDate:
         return tasksCopy.sort((a, b) => (a.created - b.created) * factor);
@@ -393,6 +430,64 @@ export class TaskViewCustomizerService {
       },
       {} as Record<string, TaskWithSubTasks[]>,
     );
+  }
+
+  /**
+   * Order group headers for display. Tag groups follow the sidebar (menu-tree)
+   * order so they match the tag-toggle menu (#8400); other group types keep the
+   * natural ascending order the keyvalue pipe used previously. Special tag
+   * buckets ('No tag', 'Unknown tag') sort after the real tags.
+   */
+  getOrderedGroupKeys(grouped: Record<string, TaskWithSubTasks[]>): string[] {
+    const keys = Object.keys(grouped);
+    const ascending = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+    if (this.selectedGroup().type !== GROUP_OPTION_TYPE.tag) {
+      return keys.sort(ascending);
+    }
+
+    const titleOrder = this._getTagTitleOrderMap();
+    return keys.sort((a, b) => {
+      const ai = titleOrder.get(a);
+      const bi = titleOrder.get(b);
+      if (ai !== undefined && bi !== undefined) return ai - bi;
+      if (ai !== undefined) return -1;
+      if (bi !== undefined) return 1;
+      return ascending(a, b);
+    });
+  }
+
+  /**
+   * Tags in sidebar (menu-tree) order. The virtual TODAY tag is excluded so this
+   * matches the tag-toggle menus, which are fed the my-day-excluded list, and so
+   * its trailing index can never leak into ordering (it's never a real task tag).
+   */
+  private _tagsInSidebarOrder(): Tag[] {
+    return this._menuTreeService.flattenTagViewTree(
+      this._allTags.filter((t) => t.id !== TODAY_TAG.id),
+    );
+  }
+
+  /** Tag id → position in the sidebar (menu-tree) order. */
+  private _getTagOrderIndexMap(): Map<string, number> {
+    return new Map(
+      this._tagsInSidebarOrder().map((tag, index): [string, number] => [tag.id, index]),
+    );
+  }
+
+  /**
+   * Tag title → lowest sidebar (menu-tree) index among tags with that title.
+   * Duplicate-titled tags collapse to one slot, matching applyGrouping which
+   * also keys its buckets by title - the two stay in agreement by construction.
+   */
+  private _getTagTitleOrderMap(): Map<string, number> {
+    const titleOrder = new Map<string, number>();
+    this._tagsInSidebarOrder().forEach((tag, index) => {
+      if (!titleOrder.has(tag.title)) {
+        titleOrder.set(tag.title, index);
+      }
+    });
+    return titleOrder;
   }
 
   private _filterByDateFields(

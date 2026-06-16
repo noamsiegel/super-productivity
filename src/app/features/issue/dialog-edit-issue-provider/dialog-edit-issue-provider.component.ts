@@ -205,8 +205,12 @@ export class DialogEditIssueProviderComponent {
   }
 
   constructor() {
+    this._ensureOAuthTokenKeyForNewPluginProvider();
     this._initOAuthAndOptions().catch((err) => {
-      console.error('[DialogEditIssueProvider] OAuth init failed', err);
+      IssueLog.err(
+        '[DialogEditIssueProvider] OAuth init failed',
+        getSafeErrorLogMeta(err),
+      );
     });
   }
 
@@ -234,7 +238,8 @@ export class DialogEditIssueProviderComponent {
     }
   }
 
-  cancel(): void {
+  async cancel(): Promise<void> {
+    await this._clearUnsavedOAuthTokens();
     this._matDialogRef.close();
   }
 
@@ -255,7 +260,11 @@ export class DialogEditIssueProviderComponent {
   }
 
   customCfgCmpSave(cfgUpdates: IssueIntegrationCfg): void {
-    IssueLog.log('customCfgCmpSave()', cfgUpdates);
+    IssueLog.log('Issue provider config component saved updates', {
+      issueProviderKey: this.issueProviderKey,
+      issueProviderId: this.model.id,
+      ...getSafeCfgUpdateLogMeta(cfgUpdates),
+    });
     this.updateModel(cfgUpdates);
   }
 
@@ -361,12 +370,16 @@ export class DialogEditIssueProviderComponent {
     }
     this.isOAuthConnecting.set(true);
     try {
-      await this._pluginBridge.startOAuthFlow(pluginId, oauthConfig);
+      await this._pluginBridge.startOAuthFlow(
+        pluginId,
+        oauthConfig,
+        this._getOAuthTokenKey(),
+      );
     } catch (e) {
       const detail = (e instanceof Error ? e.message : String(e))
         .replace(/\s+/g, ' ')
         .slice(0, 200);
-      IssueLog.err('OAuth connect failed', { message: detail });
+      IssueLog.err('OAuth connect failed', getSafeErrorLogMeta(e));
       this._snackService.open({
         type: 'ERROR',
         msg: detail ? T.F.ISSUE.S.OAUTH_FAILED_WITH_DETAIL : T.F.ISSUE.S.OAUTH_FAILED,
@@ -391,7 +404,7 @@ export class DialogEditIssueProviderComponent {
     if (!pluginId) {
       return;
     }
-    await this._pluginBridge.clearOAuthTokens(pluginId);
+    await this._pluginBridge.clearOAuthTokens(pluginId, this._getOAuthTokenKey());
     this.isOAuthConnected.set(false);
   }
 
@@ -446,10 +459,11 @@ export class DialogEditIssueProviderComponent {
         }
       } catch (e) {
         anyFailed = true;
-        console.error(
-          `[DialogEditIssueProvider] loadOptions failed for field '${field.key}':`,
-          e,
-        );
+        IssueLog.err('[DialogEditIssueProvider] loadOptions failed', {
+          issueProviderKey: this.issueProviderKey,
+          hasFieldKey: !!field.key,
+          ...getSafeErrorLogMeta(e),
+        });
         this._snackService.open({
           type: 'ERROR',
           msg: T.F.ISSUE.S.LOAD_OPTIONS_FAILED,
@@ -532,6 +546,55 @@ export class DialogEditIssueProviderComponent {
       };
     }
     return { ...model, pluginConfig: migrated } as Partial<IssueProvider>;
+  }
+
+  private _ensureOAuthTokenKeyForNewPluginProvider(): void {
+    if (this.isEdit || !this._pluginRegistry.hasProvider(this.issueProviderKey)) {
+      return;
+    }
+    const configFields = this._pluginRegistry.getConfigFields(this.issueProviderKey);
+    if (!configFields.some((f) => f.type === 'oauthButton')) {
+      return;
+    }
+    const pluginConfig =
+      ((this.model as { pluginConfig?: Record<string, unknown> }).pluginConfig as
+        | Record<string, unknown>
+        | undefined) ?? {};
+    this.model = {
+      ...this.model,
+      pluginConfig: {
+        ...pluginConfig,
+        oauthTokenKey: this.model.id,
+      },
+    } as Partial<IssueProvider>;
+  }
+
+  private _getOAuthTokenKey(): string | undefined {
+    const pluginConfig = (this.model as { pluginConfig?: Record<string, unknown> })
+      .pluginConfig;
+    const key = pluginConfig?.['oauthTokenKey'];
+    return typeof key === 'string' && key.length > 0 ? key : undefined;
+  }
+
+  private async _clearUnsavedOAuthTokens(): Promise<void> {
+    const oauthTokenKey = this._getOAuthTokenKey();
+    if (
+      this.isEdit ||
+      !oauthTokenKey ||
+      oauthTokenKey !== this.model.id ||
+      !this._pluginRegistry.hasProvider(this.issueProviderKey)
+    ) {
+      return;
+    }
+    const pluginId = this._pluginRegistry.getProvider(this.issueProviderKey)?.pluginId;
+    if (!pluginId) {
+      return;
+    }
+    try {
+      await this._pluginBridge.clearOAuthTokens(pluginId, oauthTokenKey);
+    } catch (e) {
+      IssueLog.err('OAuth cleanup failed', { message: String(e).slice(0, 200) });
+    }
   }
 
   private _getDefaultPluginConfig(): Record<string, unknown> {
@@ -746,6 +809,7 @@ export class DialogEditIssueProviderComponent {
     }
     const hasTokens = await this._pluginBridge.restoreAndCheckOAuthTokens(
       provider.pluginId,
+      this._getOAuthTokenKey(),
     );
     this.isOAuthConnected.set(hasTokens);
     if (hasTokens) {
@@ -773,3 +837,67 @@ export class DialogEditIssueProviderComponent {
     this.optionsLoadState.set(success ? 'loaded' : 'failed');
   }
 }
+
+const CREDENTIAL_LIKE_CFG_KEY_RE = /token|secret|key|password|auth|credential/i;
+
+const getSafeCfgUpdateLogMeta = (
+  cfgUpdates: IssueIntegrationCfg,
+): {
+  updateCount: number;
+  hasCredentialLikeUpdate: boolean;
+  hasPluginConfigUpdate: boolean;
+  hasDefaultNoteUpdate: boolean;
+  hasDefaultProjectUpdate: boolean;
+  defaultTagUpdateCount: number;
+} => {
+  const cfgUpdateRecord = cfgUpdates as unknown as Record<string, unknown>;
+  const updateKeys = Object.keys(cfgUpdateRecord);
+  const defaultTagIds = cfgUpdateRecord['defaultTagIds'];
+
+  return {
+    updateCount: updateKeys.length,
+    hasCredentialLikeUpdate: hasCredentialLikeCfgKey(cfgUpdateRecord, new WeakSet()),
+    hasPluginConfigUpdate: updateKeys.includes('pluginConfig'),
+    hasDefaultNoteUpdate: updateKeys.includes('defaultNote'),
+    hasDefaultProjectUpdate: updateKeys.includes('defaultProjectId'),
+    defaultTagUpdateCount: Array.isArray(defaultTagIds) ? defaultTagIds.length : 0,
+  };
+};
+
+const hasCredentialLikeCfgKey = (value: unknown, seen: WeakSet<object>): boolean => {
+  if (!value || typeof value !== 'object') {
+    return false;
+  }
+  if (seen.has(value)) {
+    return false;
+  }
+  seen.add(value);
+
+  return Object.entries(value as Record<string, unknown>).some(
+    ([key, nestedValue]) =>
+      CREDENTIAL_LIKE_CFG_KEY_RE.test(key) || hasCredentialLikeCfgKey(nestedValue, seen),
+  );
+};
+
+const getSafeErrorLogMeta = (
+  e: unknown,
+): {
+  errorName: string;
+  errorCode?: string | number;
+} => {
+  const errorName =
+    e instanceof Error
+      ? e.name
+      : typeof e === 'object' && e !== null && 'name' in e && typeof e.name === 'string'
+        ? e.name
+        : 'UnknownError';
+  const errorCode =
+    typeof e === 'object' &&
+    e !== null &&
+    'code' in e &&
+    (typeof e.code === 'string' || typeof e.code === 'number')
+      ? e.code
+      : undefined;
+
+  return errorCode === undefined ? { errorName } : { errorName, errorCode };
+};
